@@ -1,0 +1,48 @@
+{
+  "retake_markers": [
+    "let me do that again",
+    "let me try that again",
+    "let me do it again",
+    "let me try it again",
+    "let me redo that",
+    "let me redo this",
+    "i'm gonna do that again",
+    "i'm going to do that again",
+    "gonna redo that",
+    "gonna redo this",
+    "gonna try that again",
+    "one more time",
+    "starting over",
+    "start over",
+    "let me start over",
+    "hold on let me",
+    "wait let me",
+    "okay let me do",
+    "okay let me try",
+    "okay redo",
+    "redo that",
+    "do that again",
+    "do it again",
+    "try that again",
+    "try it again",
+    "that was bad",
+    "that sucked",
+    "fuck let me",
+    "fuck okay let me",
+    "shit let me",
+    "shit okay let me",
+    "shit let me try",
+    "damn let me"
+  ],
+  "profanity_words": ["fuck", "fucking", "fucked", "shit", "damn", "dammit"],
+  "protected_phrases": [
+    {
+      "name": "signature_closer",
+      "anchors": ["follow for more", "link in bio", "subscribe"],
+      "window_before": 2.0,
+      "window_after": 10.0
+    }
+  ],
+  "misheard_corrections": [],
+  "whisper_context_prompt": ""
+}

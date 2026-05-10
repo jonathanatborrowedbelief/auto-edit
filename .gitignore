@@ -1,0 +1,45 @@
+# Secrets
+.env
+
+# Python
+.venv/
+venv/
+env/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.egg-info/
+*.egg
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Editors / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Models (Silero VAD, etc — auto-downloaded on first run)
+models/
+*.pt
+*.bin
+
+# Media outputs
+*.mp4
+*.mov
+*.mkv
+*.webm
+*.wav
+*.mp3
+*.m4a
+
+# Local diagnostic dumps
+*_diagnostic.json
+.playwright-mcp/
+
+# Claude / agent state
+.claude/
