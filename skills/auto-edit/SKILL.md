@@ -43,7 +43,7 @@ ls auto_edit.py 2>/dev/null || echo "MISSING: clone github.com/jonathanatborrowe
 ls .venv/bin/python 2>/dev/null || echo "MISSING: python -m venv .venv && pip install -r requirements.txt"
 
 # 4. API key
-grep -qE '^(OPENAI_API_KEY|GROQ_API_KEY)=' .env || echo "MISSING: add OPENAI_API_KEY or GROQ_API_KEY to .env"
+grep -qE '^GROQ_API_KEY=' .env || echo "MISSING: add GROQ_API_KEY to .env (free: https://console.groq.com/keys)"
 ```
 
 If any missing → show user the install block from README. Don't try to auto-install; user should see what's happening.

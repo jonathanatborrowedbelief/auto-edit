@@ -7,6 +7,7 @@ Supports OpenAI Whisper and Groq's whisper-large-v3 (via GROQ_API_KEY).
 import os
 import re
 import json
+import sys
 import openai
 from dotenv import load_dotenv
 from pathlib import Path
@@ -14,6 +15,17 @@ from pathlib import Path
 load_dotenv()
 
 CONFIG_PATH = Path(__file__).parent / "config.json"
+
+# Transcript cache (tools/shared/transcript_cache.py): keyed by audio file
+# content hash + API params, so re-transcribing identical audio (auto_edit
+# runs this up to 3x per clip; daemon retries too) skips the paid API call.
+# Standalone deploys (vps_bundle copies this file without the repo tree)
+# simply run uncached.
+try:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from tools.shared import transcript_cache as _tcache
+except Exception:
+    _tcache = None
 
 
 def _load_config() -> dict:
@@ -104,17 +116,28 @@ def transcribe_file(file_path: str, context_prompt: str | None = None) -> str:
             config = _load_config()
             prompt = config.get("whisper_context_prompt", "")
 
-        with open(file_path, "rb") as audio_file:
-            transcript = client.audio.transcriptions.create(
-                model=whisper_model,
-                file=audio_file,
-                response_format="text",
-                language="en",
-                prompt=prompt if prompt else None
-            )
+        def _api_call() -> dict:
+            with open(file_path, "rb") as audio_file:
+                raw = client.audio.transcriptions.create(
+                    model=whisper_model,
+                    file=audio_file,
+                    response_format="text",
+                    language="en",
+                    prompt=prompt if prompt else None
+                )
+            return {"text": raw}
 
-        transcript = _fix_known_misheard_phrases(transcript)
-        print("Transcription complete.")
+        # cache the RAW transcript; misheard corrections apply on every return
+        # so a config.json corrections edit still takes effect on cache hits
+        if _tcache is not None:
+            params = {"backend": "openai-audio-api", "model": whisper_model,
+                      "response_format": "text", "language": "en", "prompt": prompt or ""}
+            raw_result, cache_hit = _tcache.get_or_compute(file_path, params, _api_call)
+        else:
+            raw_result, cache_hit = _api_call(), False
+
+        transcript = _fix_known_misheard_phrases(raw_result["text"])
+        print("Transcription complete." + (" (cache hit)" if cache_hit else ""))
         return transcript
 
     except Exception as e:
@@ -163,41 +186,58 @@ def transcribe_file_verbose(file_path: str, reference_script: str | None = None,
                     script_hint = script_hint[:remaining]
                     prompt = f"{prompt}. {script_hint}" if prompt else script_hint
 
-        with open(file_path, "rb") as audio_file:
-            transcript = client.audio.transcriptions.create(
-                model=whisper_model,
-                file=audio_file,
-                response_format="verbose_json",
-                timestamp_granularities=["word", "segment"],
-                language="en",
-                prompt=prompt if prompt else None
-            )
+        def _api_call() -> dict:
+            with open(file_path, "rb") as audio_file:
+                transcript = client.audio.transcriptions.create(
+                    model=whisper_model,
+                    file=audio_file,
+                    response_format="verbose_json",
+                    timestamp_granularities=["word", "segment"],
+                    language="en",
+                    prompt=prompt if prompt else None
+                )
 
-        result = {
-            "text": _fix_known_misheard_phrases(transcript.text),
-            "segments": [],
-            "words": [],
-            "duration": getattr(transcript, "duration", None),
-            "language": getattr(transcript, "language", None),
-        }
+            raw = {
+                "text": transcript.text,
+                "segments": [],
+                "words": [],
+                "duration": getattr(transcript, "duration", None),
+                "language": getattr(transcript, "language", None),
+            }
 
-        if hasattr(transcript, "segments") and transcript.segments:
-            for seg in transcript.segments:
-                result["segments"].append({
-                    "start": seg.start if hasattr(seg, "start") else seg.get("start"),
-                    "end": seg.end if hasattr(seg, "end") else seg.get("end"),
-                    "text": seg.text if hasattr(seg, "text") else seg.get("text", ""),
-                })
+            if hasattr(transcript, "segments") and transcript.segments:
+                for seg in transcript.segments:
+                    raw["segments"].append({
+                        "start": seg.start if hasattr(seg, "start") else seg.get("start"),
+                        "end": seg.end if hasattr(seg, "end") else seg.get("end"),
+                        "text": seg.text if hasattr(seg, "text") else seg.get("text", ""),
+                    })
 
-        if hasattr(transcript, "words") and transcript.words:
-            for w in transcript.words:
-                result["words"].append({
-                    "word": w.word if hasattr(w, "word") else w.get("word", ""),
-                    "start": w.start if hasattr(w, "start") else w.get("start"),
-                    "end": w.end if hasattr(w, "end") else w.get("end"),
-                })
+            if hasattr(transcript, "words") and transcript.words:
+                for w in transcript.words:
+                    raw["words"].append({
+                        "word": w.word if hasattr(w, "word") else w.get("word", ""),
+                        "start": w.start if hasattr(w, "start") else w.get("start"),
+                        "end": w.end if hasattr(w, "end") else w.get("end"),
+                    })
+            return raw
 
-        print(f"Verbose transcription complete. {len(result['segments'])} segments, {len(result['words'])} words.")
+        # cache the RAW result; misheard corrections apply on every return
+        # so a config.json corrections edit still takes effect on cache hits
+        if _tcache is not None:
+            params = {"backend": "openai-audio-api", "model": whisper_model,
+                      "response_format": "verbose_json",
+                      "granularities": ["word", "segment"],
+                      "language": "en", "prompt": prompt or ""}
+            raw_result, cache_hit = _tcache.get_or_compute(file_path, params, _api_call)
+        else:
+            raw_result, cache_hit = _api_call(), False
+
+        result = dict(raw_result)
+        result["text"] = _fix_known_misheard_phrases(result.get("text", ""))
+
+        print(f"Verbose transcription complete. {len(result['segments'])} segments, "
+              f"{len(result['words'])} words." + (" (cache hit)" if cache_hit else ""))
         return result
 
     except Exception as e:

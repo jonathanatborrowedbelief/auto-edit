@@ -27,7 +27,7 @@ Output: 1080x1920, H.264, 30fps, AAC 192k, CRF 18. Ready for Reels/TikTok/Shorts
 
 - **Python 3.10+**
 - **ffmpeg + ffprobe** on PATH
-- **Whisper API key** — OpenAI _or_ Groq (Groq has a generous free tier and is faster)
+- **Groq API key** — free tier, fast (`whisper-large-v3`). Get one at [console.groq.com/keys](https://console.groq.com/keys)
 
 ### Install ffmpeg
 
@@ -47,13 +47,13 @@ winget install ffmpeg
 ## Setup
 
 ```bash
-git clone git@github.com:jonathanatborrowedbelief/auto-edit.git
+git clone https://github.com/jonathanatborrowedbelief/auto-edit.git
 cd auto-edit
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 
 cp .env.example .env
-# Add OPENAI_API_KEY or GROQ_API_KEY
+# Add your GROQ_API_KEY  (free: https://console.groq.com/keys)
 ```
 
 **First run downloads Silero VAD (~20MB) via `torch.hub`.** One-time, cached locally after that.
@@ -113,7 +113,7 @@ Translation: if Whisper hears "link in bio" at timestamp `t`, the pipeline prote
 ## How it works
 
 - **Silero VAD** runs twice at different granularities — coarse pass kills silence (stage 1), fine pass kills breaths (stage 3). Local model, zero API cost
-- **Whisper** handles transcription for retake detection + protected phrase matching. OpenAI's `whisper-1` or Groq's `whisper-large-v3` (set `GROQ_API_KEY` to use Groq)
+- **Whisper** handles transcription for retake detection + protected phrase matching. Groq's `whisper-large-v3` via `GROQ_API_KEY`
 - **ffmpeg** handles all cuts via `trim` + `concat` filter_complex — no re-encoding per segment, just one final pass
 - **Hardware encoding** — macOS VideoToolbox auto-detected. Falls back to libx264 elsewhere
 
@@ -123,7 +123,7 @@ Translation: if Whisper hears "link in bio" at timestamp `t`, the pipeline prote
 
 **`ffmpeg: command not found`** — Install ffmpeg (see above). Must be on PATH.
 
-**`OPENAI_API_KEY not set`** — Add one of `OPENAI_API_KEY` or `GROQ_API_KEY` to `.env`. Groq has a free tier and supports `whisper-large-v3`.
+**`GROQ_API_KEY not set`** — Add `GROQ_API_KEY` to `.env`. Free tier at [console.groq.com/keys](https://console.groq.com/keys), supports `whisper-large-v3`.
 
 **First run hangs on `torch.hub.load`** — It's downloading Silero VAD (~20MB). Takes 30-60s on first run, instant after.
 

@@ -20,12 +20,81 @@ Usage:
 
 import argparse
 import json
+import math
 import os
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
+
+
+# ---------------------------------------------------------------------------
+# Stage failure handling — every subprocess call in the pipeline goes through
+# one of these so a failure is always loud and names the stage that failed,
+# instead of silently propagating a missing/empty file into a confusing,
+# unrelated crash several stages later.
+#
+# Root-caused 2026-07-08 (two `.daemon_state.json` "failed" entries): the
+# Drive daemon has no per-file concurrency guard, so an overlapping poll
+# cycle can launch a second `auto_edit.py` against the same source file
+# before the first finishes. Both runs are independent and fine right up
+# until the winner finishes, uploads, and does `shutil.rmtree(work_dir)` —
+# which deletes the *shared* output directory the loser's `--output` path
+# still points into. The loser's own Stage 4 output was fine; its final
+# `cp` failed because the DESTINATION's parent directory had vanished
+# (confirmed via the literal cp error text, which names the dest path, and
+# by reproducing `cp src missing-dir/out` locally — it reports the dest,
+# not the source). That daemon race is out of scope here (auto_edit.py
+# only), but every check below both closes the silent-failure gap and, for
+# the specific case that bit us, self-heals by recreating the destination
+# directory just before the final copy.
+# ---------------------------------------------------------------------------
+
+class StageError(RuntimeError):
+    """A pipeline stage failed. Message always includes the stage name."""
+
+
+def _run_stage_cmd(cmd: list[str], stage: str) -> subprocess.CompletedProcess:
+    """Run a subprocess for a pipeline stage; raise loudly on nonzero exit.
+
+    Use for any command whose failure should HALT the pipeline (not the
+    handful of intentional soft-fallback ffmpeg calls, which check
+    r.returncode themselves and degrade gracefully by design).
+    """
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        tail = (r.stderr or "").strip()
+        if len(tail) > 2000:
+            tail = tail[-2000:]
+        raise StageError(
+            f"[{stage}] command failed (exit {r.returncode}): {' '.join(cmd)}\n"
+            f"--- stderr tail ---\n{tail}"
+        )
+    return r
+
+
+def _copy_passthrough(src: str, dst: str, stage: str) -> str:
+    """Copy src -> dst as a stage's unchanged pass-through/fallback output.
+
+    Plain `cp` succeeds even when src is a truncated/zero-byte file (copies
+    zero bytes, no error) and fails opaquely if dst's parent directory
+    vanished mid-run (e.g. a concurrent duplicate job cleaning up a shared
+    work dir the moment it finishes). Both used to propagate silently until
+    a confusing failure several stages later. This raises immediately,
+    naming the stage, and self-heals a missing destination directory.
+    """
+    if not os.path.exists(src) or os.path.getsize(src) == 0:
+        raise StageError(f"[{stage}] cannot pass through: source missing or empty: {src}")
+    out_dir = os.path.dirname(os.path.abspath(dst))
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+    r = subprocess.run(["cp", src, dst], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise StageError(f"[{stage}] cp failed: {r.stderr.strip()}")
+    if not os.path.exists(dst) or os.path.getsize(dst) == 0:
+        raise StageError(f"[{stage}] cp produced missing/empty output: {dst}")
+    return dst
 
 
 # ---------------------------------------------------------------------------
@@ -100,34 +169,56 @@ def _check_hw_encoder() -> bool:
 
 
 def _encoder_args() -> list[str]:
-    """Get ffmpeg encoder args with hardware acceleration when available."""
+    """Get ffmpeg encoder args with hardware acceleration when available.
+
+    Bitrate / CRF overridable via env:
+      AUTO_EDIT_VIDEOTOOLBOX_BITRATE  (default 40M — was 12M, was too low for talking-head reels)
+      AUTO_EDIT_X264_CRF              (default H264_CRF module const, currently "18")
+    """
     if _check_hw_encoder():
-        return ["-c:v", "h264_videotoolbox", "-b:v", "12M", "-r", str(TARGET_FPS)]
-    return ["-c:v", "libx264", "-preset", "fast", "-crf", H264_CRF, "-r", str(TARGET_FPS)]
+        bitrate = os.environ.get("AUTO_EDIT_VIDEOTOOLBOX_BITRATE", "40M")
+        return ["-c:v", "h264_videotoolbox", "-b:v", bitrate, "-r", str(TARGET_FPS)]
+    crf = os.environ.get("AUTO_EDIT_X264_CRF", H264_CRF)
+    return ["-c:v", "libx264", "-preset", "fast", "-crf", crf, "-r", str(TARGET_FPS)]
 
 
 # ---------------------------------------------------------------------------
 # Stage 1: VAD Silence Removal
 # ---------------------------------------------------------------------------
 
-def _extract_audio_wav(input_path: str, output_path: str, sample_rate: int = 16000):
+def _extract_audio_wav(input_path: str, output_path: str, sample_rate: int = 16000,
+                       stage: str = "VAD audio extraction"):
     """Extract mono WAV audio for Silero VAD."""
-    subprocess.run(
+    r = subprocess.run(
         ["ffmpeg", "-y", "-i", input_path,
          "-vn", "-ar", str(sample_rate), "-ac", "1", "-acodec", "pcm_s16le",
          "-loglevel", "error", output_path],
-        capture_output=True, check=True,
+        capture_output=True, text=True,
     )
+    if r.returncode != 0:
+        raise StageError(
+            f"[{stage}] ffmpeg audio extraction failed for {input_path} "
+            f"(exit {r.returncode}): {r.stderr.strip()[-1000:]}"
+        )
 
 
-def _get_duration(path: str) -> float:
+def _get_duration(path: str, stage: str = "probe duration") -> float:
     """Get media duration in seconds via ffprobe."""
     r = subprocess.run(
         ["ffprobe", "-v", "error", "-show_entries", "format=duration",
          "-of", "default=noprint_wrappers=1:nokey=1", path],
         capture_output=True, text=True,
     )
-    return float(r.stdout.strip())
+    out = r.stdout.strip()
+    if r.returncode != 0 or not out:
+        raise StageError(
+            f"[{stage}] ffprobe could not read duration of {path} "
+            f"(exit {r.returncode}): {r.stderr.strip()[-500:]}"
+        )
+    try:
+        return float(out)
+    except ValueError:
+        raise StageError(f"[{stage}] ffprobe returned non-numeric duration for {path}: {out!r}") from None
 
 
 def _detect_speech_segments(audio_path: str, min_speech: float = 0.25,
@@ -185,13 +276,35 @@ def _add_padding(segments: list, padding_s: float, duration: float) -> list:
     return merged
 
 
-def _build_trim_concat_filter(segments: list) -> str:
-    """Build ffmpeg trim+concat filter_complex for speech segments."""
-    n = len(segments)
+def _get_fps(path: str) -> float:
+    """Input video frame rate (e.g. 24.0, 29.97) via ffprobe."""
+    r = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0",
+         "-show_entries", "stream=r_frame_rate", "-of", "csv=p=0", path],
+        capture_output=True, text=True,
+    )
+    num, den = r.stdout.strip().split(",")[0].split("/")
+    return float(num) / float(den)
+
+
+def _build_trim_concat_filter(segments: list, fps: float) -> str:
+    """Build ffmpeg trim+concat filter_complex for speech segments.
+
+    Cut points are snapped to the input frame grid. Unsnapped cuts quantize
+    video to whole frames while audio cuts sample-exact, leaving up to half a
+    frame of A/V offset PER SEGMENT — a random walk that audibly desyncs the
+    tail of a reel after ~20+ cuts (up to ±21ms/cut at 24fps).
+    """
+    snapped = []
+    for s, e in segments:
+        s = round(s * fps) / fps
+        e = max(round(e * fps) / fps, s + 1.0 / fps)
+        snapped.append((s, e))
+    n = len(snapped)
     parts = []
-    for i, (s, e) in enumerate(segments):
+    for i, (s, e) in enumerate(snapped):
         parts.append(f"[0:v]trim=start={s:.6f}:end={e:.6f},setpts=PTS-STARTPTS[v{i}]")
-    for i, (s, e) in enumerate(segments):
+    for i, (s, e) in enumerate(snapped):
         parts.append(f"[0:a]atrim=start={s:.6f}:end={e:.6f},asetpts=PTS-STARTPTS[a{i}]")
     concat_in = "".join(f"[v{i}][a{i}]" for i in range(n))
     parts.append(f"{concat_in}concat=n={n}:v=1:a=1[outv][outa]")
@@ -213,7 +326,7 @@ def stage_silence_removal(input_path: str, output_path: str,
     print("\n=== Stage 1: VAD Silence Removal ===")
     t0 = time.time()
 
-    duration = _get_duration(input_path)
+    duration = _get_duration(input_path, stage="Stage 1: silence removal")
     print(f"  Input duration: {duration:.1f}s ({duration/60:.1f} min)")
 
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
@@ -221,7 +334,7 @@ def stage_silence_removal(input_path: str, output_path: str,
 
     try:
         print("  Extracting audio for VAD...")
-        _extract_audio_wav(input_path, wav_path)
+        _extract_audio_wav(input_path, wav_path, stage="Stage 1: VAD audio extraction")
 
         print("  Running Silero VAD...")
         segments = _detect_speech_segments(wav_path, min_speech, min_silence)
@@ -232,8 +345,8 @@ def stage_silence_removal(input_path: str, output_path: str,
 
     if not segments:
         print("  WARNING: No speech detected! Copying input unchanged.")
-        subprocess.run(["cp", input_path, output_path], check=True)
-        return output_path
+        return _copy_passthrough(input_path, output_path,
+                                 stage="Stage 1: silence removal (no speech detected)")
 
     segments = _merge_close_segments(segments, merge_gap)
     segments = _add_padding(segments, padding_ms / 1000, duration)
@@ -258,14 +371,10 @@ def stage_silence_removal(input_path: str, output_path: str,
         if merged_count:
             print(f"  Protected {merged_count} gap(s) overlapping protected phrase (kept in)")
 
-    # Always start from 0:00
-    if segments[0][0] > 0:
-        segments[0] = (0.0, segments[0][1])
-
     total_speech = sum(e - s for s, e in segments)
     print(f"  Keeping {total_speech:.1f}s of {duration:.1f}s ({100*total_speech/duration:.0f}%)")
 
-    filter_complex = _build_trim_concat_filter(segments)
+    filter_complex = _build_trim_concat_filter(segments, _get_fps(input_path))
 
     with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False) as f:
         f.write(filter_complex)
@@ -283,14 +392,11 @@ def stage_silence_removal(input_path: str, output_path: str,
             output_path,
         ]
         print("  Running ffmpeg trim+concat...")
-        r = subprocess.run(cmd, capture_output=True, text=True)
-        if r.returncode != 0:
-            print(f"  ERROR: ffmpeg failed: {r.stderr[:500]}")
-            sys.exit(1)
+        _run_stage_cmd(cmd, stage="Stage 1: silence removal (trim+concat)")
     finally:
         os.remove(filter_script)
 
-    new_dur = _get_duration(output_path)
+    new_dur = _get_duration(output_path, stage="Stage 1: silence removal")
     removed = duration - new_dur
     print(f"  Result: {new_dur:.1f}s (removed {removed:.1f}s / {100*removed/duration:.0f}%)")
     print(f"  Stage 1 done in {time.time()-t0:.1f}s")
@@ -327,7 +433,7 @@ def stage_breath_removal(input_path: str, output_path: str,
         wav_path = tmp.name
 
     try:
-        _extract_audio_wav(input_path, wav_path)
+        _extract_audio_wav(input_path, wav_path, stage="Stage 3: VAD audio extraction")
 
         model, utils = torch.hub.load(
             repo_or_dir="snakers4/silero-vad",
@@ -355,8 +461,8 @@ def stage_breath_removal(input_path: str, output_path: str,
 
     if not stamps:
         print("  WARNING: Silero found no speech segments. Skipping breath removal.")
-        subprocess.run(["cp", input_path, output_path], check=True)
-        return output_path
+        return _copy_passthrough(input_path, output_path,
+                                 stage="Stage 3: breath removal (no speech segments)")
 
     breath_gaps = []
     pauses = []
@@ -374,8 +480,8 @@ def stage_breath_removal(input_path: str, output_path: str,
 
     if not breath_gaps:
         print("  No breath gaps found. Skipping.")
-        subprocess.run(["cp", input_path, output_path], check=True)
-        return output_path
+        return _copy_passthrough(input_path, output_path,
+                                 stage="Stage 3: breath removal (no breath gaps)")
 
     # Filter out gaps inside protected phrase windows
     protected_windows = _find_protected_windows(words or [])
@@ -395,14 +501,14 @@ def stage_breath_removal(input_path: str, output_path: str,
 
     if not breath_gaps:
         print("  No breath gaps found outside protected windows. Skipping.")
-        subprocess.run(["cp", input_path, output_path], check=True)
-        return output_path
+        return _copy_passthrough(input_path, output_path,
+                                 stage="Stage 3: breath removal (no gaps outside protected windows)")
 
     total_breath = sum(d for _, _, d in breath_gaps)
     print(f"  Found {len(breath_gaps)} breaths ({total_breath:.2f}s), "
           f"{len(pauses)} strategic pauses (preserved)")
 
-    duration = _get_duration(input_path)
+    duration = _get_duration(input_path, stage="Stage 3: breath removal")
     keep_segments = []
     cursor = 0.0
     for gap_start, gap_end, _ in breath_gaps:
@@ -413,10 +519,10 @@ def stage_breath_removal(input_path: str, output_path: str,
         keep_segments.append((cursor, duration))
 
     if not keep_segments:
-        subprocess.run(["cp", input_path, output_path], check=True)
-        return output_path
+        return _copy_passthrough(input_path, output_path,
+                                 stage="Stage 3: breath removal (no keep segments)")
 
-    filter_complex = _build_trim_concat_filter(keep_segments)
+    filter_complex = _build_trim_concat_filter(keep_segments, _get_fps(input_path))
 
     with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False) as f:
         f.write(filter_complex)
@@ -438,12 +544,12 @@ def stage_breath_removal(input_path: str, output_path: str,
         if r.returncode != 0:
             print(f"  WARNING: Breath removal failed: {r.stderr[:300]}")
             print("  Falling back to input without breath removal.")
-            subprocess.run(["cp", input_path, output_path], check=True)
-            return output_path
+            return _copy_passthrough(input_path, output_path,
+                                     stage="Stage 3: breath removal (ffmpeg cut fallback)")
     finally:
         os.remove(filter_script)
 
-    new_dur = _get_duration(output_path)
+    new_dur = _get_duration(output_path, stage="Stage 3: breath removal")
     print(f"  Cut {total_breath:.2f}s of breaths across {len(breath_gaps)} gaps")
     print(f"  Result: {new_dur:.1f}s (was {duration:.1f}s)")
     print(f"  Stage 3 done in {time.time()-t0:.1f}s")
@@ -474,10 +580,16 @@ def stage_audio_normalize(input_path: str, output_path: str,
         "-f", "null", "-",
     ]
     r = subprocess.run(measure_cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        # Don't swallow this: a nonzero exit here used to be indistinguishable
+        # from "ran fine, just no loudnorm JSON" — surface it, then still fall
+        # through to the single-pass path below (pass 2 has its own fallback).
+        print(f"  WARNING: [Stage 4] loudness measurement pass failed (exit {r.returncode}): "
+              f"{r.stderr.strip()[-500:]}")
 
     measured = _parse_loudnorm_output(r.stderr)
 
-    if measured:
+    if measured and _loudnorm_measurement_valid(measured):
         print(f"  Measured: I={measured.get('input_i', '?')} LUFS, "
               f"TP={measured.get('input_tp', '?')} dBTP, "
               f"LRA={measured.get('input_lra', '?')}")
@@ -494,7 +606,14 @@ def stage_audio_normalize(input_path: str, output_path: str,
             f"alimiter=limit=0.95:level=false"
         )
     else:
-        print("  WARNING: Could not parse loudness measurement. Using single-pass fallback.")
+        if measured:
+            # Parsed fine, but out of loudnorm's accepted range (e.g. a fully
+            # silent clip measures input_i="-inf", which pass 2 rejects with
+            # "Value -inf for parameter 'measured_I' out of range [-99 - 0]").
+            print(f"  WARNING: Loudness measurement out of range (I={measured.get('input_i')}) "
+                  f"— likely silent/near-silent audio. Using single-pass fallback.")
+        else:
+            print("  WARNING: Could not parse loudness measurement. Using single-pass fallback.")
         af_chain = (
             f"highpass=f=80,"
             f"acompressor=threshold=-20dB:ratio=3:attack=5:release=50:makeup=2dB,"
@@ -516,8 +635,8 @@ def stage_audio_normalize(input_path: str, output_path: str,
     if r.returncode != 0:
         print(f"  WARNING: Audio normalization failed: {r.stderr[:300]}")
         print("  Falling back to input without normalization.")
-        subprocess.run(["cp", input_path, output_path], check=True)
-        return output_path
+        return _copy_passthrough(input_path, output_path,
+                                 stage="Stage 4: audio normalization (pass-2 fallback)")
 
     verify = subprocess.run(
         ["ffmpeg", "-i", output_path, "-af",
@@ -548,6 +667,26 @@ def _parse_loudnorm_output(stderr: str) -> dict | None:
         return None
     except (json.JSONDecodeError, ValueError):
         return None
+
+
+def _loudnorm_measurement_valid(measured: dict) -> bool:
+    """True if measured stats are finite numbers the 2nd loudnorm pass will accept.
+
+    A fully/near-silent clip measures at -inf LUFS (input_i="-inf"). loudnorm's
+    JSON parses that fine (it's valid JSON), but feeding measured_I=-inf into the
+    2nd pass makes ffmpeg reject the filter outright: "Value -inf for parameter
+    'measured_I' out of range [-99 - 0]" (confirmed via direct repro, 2026-07-08).
+    Without this check that failure was swallowed by pass 2's own fallback, but
+    it still wasted a doomed ffmpeg run every time. Route straight to the
+    single-pass fallback instead.
+    """
+    for key in ("input_i", "input_tp", "input_thresh"):
+        try:
+            if not math.isfinite(float(measured.get(key, "nan"))):
+                return False
+        except (TypeError, ValueError):
+            return False
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -617,11 +756,11 @@ def _transcribe_video(input_path: str, reference_script: str | None = None) -> l
         audio_path = tmp.name
 
     try:
-        subprocess.run(
+        _run_stage_cmd(
             ["ffmpeg", "-y", "-i", input_path, "-vn",
              "-acodec", "aac", "-b:a", "192k",
              "-loglevel", "error", audio_path],
-            capture_output=True, check=True,
+            stage="transcription audio extraction",
         )
         result = transcribe_file_verbose(audio_path, reference_script=reference_script)
         return result.get("words", [])
@@ -676,10 +815,11 @@ def stage_retake_detection(input_path: str, output_path: str,
 
     if not words:
         print("  WARNING: No word timestamps. Skipping retake detection.")
-        subprocess.run(["cp", input_path, output_path], check=True)
+        _copy_passthrough(input_path, output_path,
+                          stage="Stage 2: retake detection (no word timestamps)")
         return output_path, [], diag
 
-    duration = _get_duration(input_path)
+    duration = _get_duration(input_path, stage="Stage 2: retake detection")
 
     transcript_text = " ".join(w.get("word", "").strip() for w in words if w.get("word", "").strip())
 
@@ -700,7 +840,8 @@ def stage_retake_detection(input_path: str, output_path: str,
 
     if not retakes:
         print("  No retake markers found — clean recording!")
-        subprocess.run(["cp", input_path, output_path], check=True)
+        _copy_passthrough(input_path, output_path,
+                          stage="Stage 2: retake detection (no markers found)")
         if diagnostic:
             diag["retakes_found"] = 0
         return output_path, words, diag
@@ -713,7 +854,8 @@ def stage_retake_detection(input_path: str, output_path: str,
 
     if not cut_regions:
         print("  No cut regions generated. Skipping.")
-        subprocess.run(["cp", input_path, output_path], check=True)
+        _copy_passthrough(input_path, output_path,
+                          stage="Stage 2: retake detection (no cut regions)")
         return output_path, words, diag
 
     keep_segments = []
@@ -738,7 +880,7 @@ def stage_retake_detection(input_path: str, output_path: str,
         diag["cut_regions"] = [[round(s, 3), round(e, 3)] for s, e in cut_regions]
         diag["keep_segments"] = [[round(s, 3), round(e, 3)] for s, e in keep_segments]
 
-    filter_complex = _build_trim_concat_filter(keep_segments)
+    filter_complex = _build_trim_concat_filter(keep_segments, _get_fps(input_path))
 
     with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False) as f:
         f.write(filter_complex)
@@ -761,12 +903,13 @@ def stage_retake_detection(input_path: str, output_path: str,
         if r.returncode != 0:
             print(f"  WARNING: ffmpeg cut failed: {r.stderr[:300]}")
             print("  Falling back to input without retake removal.")
-            subprocess.run(["cp", input_path, output_path], check=True)
+            _copy_passthrough(input_path, output_path,
+                              stage="Stage 2: retake detection (ffmpeg cut fallback)")
             return output_path, words, diag
     finally:
         os.remove(filter_script)
 
-    new_dur = _get_duration(output_path)
+    new_dur = _get_duration(output_path, stage="Stage 2: retake detection")
     print(f"  Result: {new_dur:.1f}s (cut {duration - new_dur:.1f}s)")
     print(f"  Stage 2 done in {time.time()-t0:.1f}s")
     return output_path, words, diag
@@ -960,6 +1103,7 @@ def auto_edit(input_path: str, output_path: str,
                               protected_windows=protected_windows)
         stage_files.append(s1_out)
         current = s1_out
+        stage_label = "Stage 1 (silence removal)"
 
         # Shared Whisper transcription
         whisper_words = None
@@ -980,6 +1124,7 @@ def auto_edit(input_path: str, output_path: str,
             retakes_were_cut = (result_path == s2_out and os.path.exists(s2_out)
                                 and _get_duration(s2_out) < _get_duration(current) - 0.5)
             current = s2_out
+            stage_label = "Stage 2 (retake detection)"
             if retakes_were_cut:
                 whisper_words = None
 
@@ -1000,6 +1145,7 @@ def auto_edit(input_path: str, output_path: str,
             stage_breath_removal(current, s3_out, words=words_for_breath)
             stage_files.append(s3_out)
             current = s3_out
+            stage_label = "Stage 3 (breath removal)"
         else:
             print("\n=== Stage 3: Breath Removal [SKIPPED] ===")
 
@@ -1009,13 +1155,38 @@ def auto_edit(input_path: str, output_path: str,
             stage_audio_normalize(current, s4_out)
             stage_files.append(s4_out)
             current = s4_out
+            stage_label = "Stage 4 (audio normalization)"
         else:
             print("\n=== Stage 4: Audio Normalization [SKIPPED] ===")
 
-        subprocess.run(["cp", current, output_path], check=True)
+        # Final copy to the caller-provided output path. `current` is one of
+        # this process's OWN private tmp_dir files — if a stage above
+        # returned without raising, it should exist. Verify anyway: don't
+        # let a missing/empty stage output surface as a bare, unlabeled `cp`
+        # crash (see StageError note at top of file for the incident this
+        # closes — a concurrent duplicate run deleting the *destination*
+        # directory out from under this one).
+        if not os.path.exists(current) or os.path.getsize(current) == 0:
+            raise StageError(
+                f"[final copy] {stage_label} output is missing or empty: {current}\n"
+                f"That stage returned without raising, but its output file is gone. "
+                f"Likely cause: something external removed it mid-run (e.g. a "
+                f"duplicate/overlapping job for the same source finishing first "
+                f"and cleaning up a shared directory)."
+            )
+        out_dir = os.path.dirname(os.path.abspath(output_path))
+        if out_dir:
+            # Self-heal: recreate the destination directory if a concurrent
+            # process's cleanup removed it while this run was still going.
+            os.makedirs(out_dir, exist_ok=True)
+        cp_result = subprocess.run(["cp", current, output_path], capture_output=True, text=True)
+        if cp_result.returncode != 0:
+            raise StageError(f"[final copy] cp failed: {cp_result.stderr.strip()}")
+        if not os.path.exists(output_path) or os.path.getsize(output_path) == 0:
+            raise StageError(f"[final copy] cp produced missing/empty output: {output_path}")
 
-        orig_dur = _get_duration(input_path)
-        final_dur = _get_duration(output_path)
+        orig_dur = _get_duration(input_path, stage="final duration check")
+        final_dur = _get_duration(output_path, stage="final duration check")
         total_removed = orig_dur - final_dur
         total_time = time.time() - overall_t0
 
@@ -1096,19 +1267,26 @@ Examples:
         else:
             print(f"  Reference script: {len(reference_script)} chars")
 
-    auto_edit(
-        input_path=args.input,
-        output_path=args.output,
-        min_silence=args.min_silence,
-        min_speech=args.min_speech,
-        padding_ms=args.padding,
-        merge_gap=args.merge_gap,
-        skip_breaths=args.skip_breaths,
-        skip_normalize=args.skip_normalize,
-        skip_retakes=args.skip_retakes,
-        diagnostic=args.diagnostic,
-        reference_script=reference_script,
-    )
+    try:
+        auto_edit(
+            input_path=args.input,
+            output_path=args.output,
+            min_silence=args.min_silence,
+            min_speech=args.min_speech,
+            padding_ms=args.padding,
+            merge_gap=args.merge_gap,
+            skip_breaths=args.skip_breaths,
+            skip_normalize=args.skip_normalize,
+            skip_retakes=args.skip_retakes,
+            diagnostic=args.diagnostic,
+            reference_script=reference_script,
+        )
+    except StageError as e:
+        # Clean, stage-named failure — no swallowed ffmpeg errors, no bare
+        # generic traceback. Exit code contract unchanged: nonzero on any
+        # failure (the daemon relies on this).
+        print(f"\nFATAL: {e}", file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":
