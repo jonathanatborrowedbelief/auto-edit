@@ -43,3 +43,7 @@ models/
 
 # Claude / agent state
 .claude/
+
+# Local creator profile (per machine, never commit)
+creator-profile.json
+

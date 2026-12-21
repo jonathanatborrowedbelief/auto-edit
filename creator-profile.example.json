@@ -1,0 +1,52 @@
+{
+  "setup_complete": false,
+  "creator": {
+    "name": "",
+    "handle": "",
+    "niche": "",
+    "language": "en"
+  },
+  "machine": {
+    "os": "",
+    "ai_agent": ""
+  },
+  "recording": {
+    "camera": "",
+    "microphone": "",
+    "aspect_ratio": "9:16",
+    "resolution": "1080x1920",
+    "fps": 30,
+    "on_camera": true
+  },
+  "platforms": [
+    "instagram_reels",
+    "tiktok",
+    "youtube_shorts"
+  ],
+  "folders": {
+    "raw_footage": "",
+    "scripts": "scripts/",
+    "exports": ""
+  },
+  "editing": {
+    "max_silence_s": 0.3,
+    "remove_filler_words": true,
+    "remove_breaths": true,
+    "target_loudness_lufs": -14,
+    "captions": true,
+    "caption_style": "",
+    "music": true,
+    "music_notes": "instrumental, no lyrics, under the voice",
+    "style_notes": ""
+  },
+  "transcription": {
+    "provider": "groq",
+    "script_vocabulary_file": ""
+  },
+  "auto_edit": {
+    "config": "config.json",
+    "skip_breaths": false,
+    "skip_retakes": false,
+    "skip_normalize": false
+  }
+}

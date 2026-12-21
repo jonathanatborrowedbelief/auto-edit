@@ -1,3 +1,26 @@
+> **New here? Start with the `getting-started` skill.** Open this repo in your AI coding agent and say
+> "get started". It interviews you, checks ffmpeg/Python/transcription, and saves `creator-profile.json`.
+> The full pipeline (research, hooks, scripting, shot plan, auto-edit, edit pass, review) is in [AGENTS.md](AGENTS.md).
+
+## Skills in this repo
+
+| Skill | Use it for |
+|---|---|
+| `getting-started` | First run: interview, prerequisites, creator profile |
+| `ugc-creator-identity` | Define the on-camera voice and ideal viewer |
+| `ugc-reference-scout` | Vet viral references worth adapting |
+| `ugc-video-analysis` | Explain why a video worked or flopped |
+| `ugc-hook-rebuild` | Write and score hooks |
+| `ugc-script-reconstruct` | Turn a reference script into an original script |
+| `ugc-script-from-framework` | Write a script from scratch |
+| `ugc-shot-plan` | Plan each shot of a script |
+| `auto-edit` | Cut silences, retakes and breaths; master audio |
+| `ugc-edit-pass` | Captions, music, SFX, b-roll, zooms, final review |
+
+Install for Claude Code: `mkdir -p ~/.claude/skills && cp -r skills/* ~/.claude/skills/` (keep this repo as the working folder).
+
+---
+
 # auto-edit
 
 **Single-command talking head video editor.** Drop in raw footage → get a tight cut ready for captions.
@@ -151,4 +174,4 @@ MIT. Use it, modify it, ship it. See [LICENSE](LICENSE).
 
 ## Built by
 
-[@ai.systemsbyjon](https://instagram.com/ai.systemsbyjon) — AI systems for solo operators. I cut every reel I record with this script.
+Built for talking-head creators who edit with AI agents.

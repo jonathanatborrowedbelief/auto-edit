@@ -82,3 +82,28 @@ After pipeline completes:
 If user hits a cut killing their signature line / CTA / dramatic pause → edit `config.json` `protected_phrases`. Add anchor words + time window. No re-render needed for config changes; just re-run pipeline.
 
 If user has recurring Whisper mishears ("Venmo" → "vend me") → add to `misheard_corrections`.
+
+## Creator profile (read first)
+
+If `creator-profile.json` exists at the repo root, read it before running:
+- **Input folder:** look for raw footage in `folders.raw_footage` when the user doesn't give a path.
+- **Output folder:** write the clean cut to `folders.exports` when set; otherwise `<input-stem>_clean.mp4` next to the input.
+- **Breaths:** if `editing.remove_breaths` is `false`, add `--skip-breaths`.
+- **Script vocabulary:** if the user has the script, pass `--script-file <script>`.
+- **Language:** `retake_markers` in `config.json` are English; if `creator.language` is not English, update them first.
+
+If `creator-profile.json` is missing, run `getting-started` first (or continue with the defaults above).
+
+## QA after the run: no silence longer than 0.3 s
+
+House rule: no pause, hesitation or silence longer than **0.3 s** (including breaths), and no filler
+("uh", "um"), restarts or false starts. `auto_edit.py` cuts silences with `--min-silence` default
+**0.5 s**, so check the output:
+
+```bash
+python3 scripts/silence_check.py <OUTPUT> --profile     # limit = editing.max_silence_s (default 0.30)
+```
+
+If it reports gaps over the limit, re-run with a tighter threshold, e.g. `--min-silence 0.3`, and check
+again. Keep intentional dramatic pauses that are protected in `config.json` `protected_phrases`.
+Also read the `--diagnostic` transcript for leftover filler words or retakes and flag them.
